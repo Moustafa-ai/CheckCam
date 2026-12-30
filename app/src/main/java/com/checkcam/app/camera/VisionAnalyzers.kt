@@ -5,19 +5,20 @@ import androidx.camera.core.ImageProxy
 import com.checkcam.app.model.DetectionBox
 import com.checkcam.app.model.DetectionMode
 import com.checkcam.app.model.ThreatLevel
-import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 object VisionAnalyzers {
 
-    private const val GRID_COLS = 32
-    private const val GRID_ROWS = 24
+    private const val GRID_COLS = 36
+    private const val GRID_ROWS = 28
 
     /**
-     * Method 2 (Default): Infrared (IR) spot detection.
-     * Detects bright hotspots in dark/dim scenes and characteristic purple/magenta IR LED bleed
-     * in YUV chroma channels.
+     * Method 2 (Default): Precision Infrared (IR) point-source detector.
+     * Rejects broad ambient light on doors/walls by requiring:
+     * 1) True purple/magenta CMOS IR bleed (both U > 136 and V > 136) OR ultra-sharp dark-room hotspot.
+     * 2) Steep 4-way point-source contrast drop-off (eliminates wall/door edges and large lamps).
+     * 3) Compact size (< 2.8% of frame).
      */
     fun detectInfraredSpots(
         image: ImageProxy,
@@ -46,9 +47,9 @@ object VisionAnalyzers {
         var sumY = 0L
         var sampleCount = 0
 
-        for (y in 0 until height step 8) {
+        for (y in 0 until height step 10) {
             val rowOffset = y * yRowStride
-            for (x in 0 until width step 8) {
+            for (x in 0 until width step 10) {
                 val idx = rowOffset + x * yPixStride
                 if (idx < yBuf.limit()) {
                     sumY += (yBuf.get(idx).toInt() and 0xFF)
@@ -58,38 +59,54 @@ object VisionAnalyzers {
         }
         val avgY = if (sampleCount > 0) (sumY / sampleCount).toInt() else 128
 
-        // Higher sensitivity lowers the required luminance threshold
-        val baseThreshold = (235 - (sensitivity * 65)).toInt().coerceIn(140, 240)
-        val effectiveThreshold = if (avgY < 70) {
-            (baseThreshold - 25).coerceAtLeast(125)
+        // Higher threshold so normal indoor reflections on doors/walls are ignored
+        val baseThreshold = (242 - (sensitivity * 42)).toInt().coerceIn(185, 245)
+        val effectiveThreshold = if (avgY < 55) {
+            (baseThreshold - 15).coerceAtLeast(170)
         } else {
-            baseThreshold.coerceAtLeast(avgY + 65)
+            baseThreshold.coerceAtLeast(avgY + 85).coerceAtMost(248)
         }
+
+        val ringOffset = (min(width, height) / 28).coerceIn(10, 22)
+        val minContrast = (95 - sensitivity * 30).toInt().coerceIn(55, 100)
 
         val cellHits = IntArray(GRID_COLS * GRID_ROWS)
         val cellPurpleHits = IntArray(GRID_COLS * GRID_ROWS)
         val cellMaxY = IntArray(GRID_COLS * GRID_ROWS)
 
-        for (py in 0 until height step step) {
+        for (py in ringOffset until (height - ringOffset) step step) {
             val gy = (py * GRID_ROWS) / height
             val yRow = py * yRowStride
             val uvRow = (py / 2) * uRowStride
             val vRow = (py / 2) * vRowStride
 
-            for (px in 0 until width step step) {
+            for (px in ringOffset until (width - ringOffset) step step) {
                 val yIdx = yRow + px * yPixStride
                 if (yIdx >= yBuf.limit()) continue
                 val luma = yBuf.get(yIdx).toInt() and 0xFF
                 if (luma < effectiveThreshold) continue
+
+                // 4-way point-source drop-off check (rejects broad light patches & straight edges)
+                val topY = safeY(yBuf, (py - ringOffset) * yRowStride + px * yPixStride)
+                val botY = safeY(yBuf, (py + ringOffset) * yRowStride + px * yPixStride)
+                val leftY = safeY(yBuf, yRow + (px - ringOffset) * yPixStride)
+                val rightY = safeY(yBuf, yRow + (px + ringOffset) * yPixStride)
+
+                val ringAvg = (topY + botY + leftY + rightY) / 4
+                val maxNeighbor = max(max(topY, botY), max(leftY, rightY))
+                if (luma - ringAvg < minContrast) continue
+                // At least opposite pairs must drop off so edges of doors/windows are rejected
+                if (luma - maxNeighbor < 25) continue
 
                 val uIdx = uvRow + (px / 2) * uPixStride
                 val vIdx = vRow + (px / 2) * vPixStride
                 val uVal = if (uIdx < uBuf.limit()) (uBuf.get(uIdx).toInt() and 0xFF) else 128
                 val vVal = if (vIdx < vBuf.limit()) (vBuf.get(vIdx).toInt() and 0xFF) else 128
 
-                // IR LEDs on CMOS sensors typically bleed into Red + Blue => U > 130 & V > 130 (purple/magenta)
-                val isIrPurple = (uVal > 132 && vVal > 132) || (uVal > 142 && luma > 200)
-                val isDarkRoomHotspot = avgY < 85 && luma > effectiveThreshold + 20
+                // IR LEDs on CMOS sensors bleed into BOTH Blue (U) and Red (V) => purple/magenta
+                // Warm wood/door light has low U (< 122), so requiring U > 135 & V > 135 filters it out
+                val isIrPurple = (uVal > 135 && vVal > 135 && luma >= 205)
+                val isDarkRoomHotspot = avgY < 55 && luma >= 235 && (luma - ringAvg >= 110)
 
                 if (isIrPurple || isDarkRoomHotspot) {
                     val gx = (px * GRID_COLS) / width
@@ -108,16 +125,17 @@ object VisionAnalyzers {
             cellMaxY = cellMaxY,
             rotationDegrees = rotation,
             mode = DetectionMode.IR_DETECTION,
-            maxAreaRatio = 0.14f,
+            maxAreaRatio = 0.028f,
+            minHits = 2,
             labelBuilder = { hasBonus, conf ->
-                if (hasBonus && conf >= 0.72f) "كاميرا IR محتملة" else "اشتباه مصدر IR"
+                if (hasBonus && conf >= 0.78f) "كاميرا IR محتملة" else "اشتباه مصدر IR"
             }
         )
     }
 
     /**
-     * Method 1: Lens Glint / Retro-reflection detection (best used with Flashlight ON).
-     * Looks for small, sharp, high-contrast specular reflections surrounded by darker pixels.
+     * Method 1: Precision Lens Glint / Retro-reflection detector (used with Flashlight ON).
+     * Requires a tiny, sharp, circular peak darker on all 4 sides.
      */
     fun detectLensGlints(
         image: ImageProxy,
@@ -132,8 +150,9 @@ object VisionAnalyzers {
         val yRowStride = yPlane.rowStride
         val yPixStride = yPlane.pixelStride
 
-        val glintThreshold = (242 - (sensitivity * 38)).toInt().coerceIn(190, 248)
-        val ringOffset = 10
+        val glintThreshold = (246 - (sensitivity * 30)).toInt().coerceIn(210, 248)
+        val ringOffset = (min(width, height) / 30).coerceIn(9, 20)
+        val minContrast = (105 - sensitivity * 30).toInt().coerceIn(65, 110)
         val step = 3
 
         val cellHits = IntArray(GRID_COLS * GRID_ROWS)
@@ -150,20 +169,21 @@ object VisionAnalyzers {
                 val centerY = yBuf.get(idx).toInt() and 0xFF
                 if (centerY < glintThreshold) continue
 
-                // Sample 4 cardinal neighbors at ringOffset to verify sharp point reflection
-                val topY = yBuf.get((py - ringOffset) * yRowStride + px * yPixStride).toInt() and 0xFF
-                val botY = yBuf.get((py + ringOffset) * yRowStride + px * yPixStride).toInt() and 0xFF
-                val leftY = yBuf.get(rowOff + (px - ringOffset) * yPixStride).toInt() and 0xFF
-                val rightY = yBuf.get(rowOff + (px + ringOffset) * yPixStride).toInt() and 0xFF
+                val topY = safeY(yBuf, (py - ringOffset) * yRowStride + px * yPixStride)
+                val botY = safeY(yBuf, (py + ringOffset) * yRowStride + px * yPixStride)
+                val leftY = safeY(yBuf, rowOff + (px - ringOffset) * yPixStride)
+                val rightY = safeY(yBuf, rowOff + (px + ringOffset) * yPixStride)
 
                 val ringAvg = (topY + botY + leftY + rightY) / 4
+                val maxNeighbor = max(max(topY, botY), max(leftY, rightY))
                 val contrast = centerY - ringAvg
 
-                if (contrast >= 60) {
+                // Must drop off sharply on ALL sides (rejects door edges & flat reflections)
+                if (contrast >= minContrast && (centerY - maxNeighbor) >= 40) {
                     val gx = (px * GRID_COLS) / width
                     val cellIdx = gy * GRID_COLS + gx
                     cellHits[cellIdx]++
-                    if (contrast >= 105) cellSharpHits[cellIdx]++
+                    if (contrast >= 125) cellSharpHits[cellIdx]++
                     if (centerY > cellMaxY[cellIdx]) cellMaxY[cellIdx] = centerY
                 }
             }
@@ -176,16 +196,17 @@ object VisionAnalyzers {
             cellMaxY = cellMaxY,
             rotationDegrees = rotation,
             mode = DetectionMode.LENS_GLINT,
-            maxAreaRatio = 0.08f,
+            maxAreaRatio = 0.022f,
+            minHits = 2,
             labelBuilder = { hasSharp, conf ->
-                if (hasSharp && conf >= 0.75f) "لمعة عدسة قوية" else "اشتباه عدسة (انعكاس)"
+                if (hasSharp && conf >= 0.78f) "لمعة عدسة قوية" else "اشتباه عدسة (انعكاس)"
             }
         )
     }
 
     /**
      * Pinhole aperture detector: finds tiny dark circular spots surrounded by a brighter,
-     * relatively uniform surface (runs alongside AI mode).
+     * uniform surface (runs alongside AI mode).
      */
     fun detectPinholeApertures(
         image: ImageProxy,
@@ -200,8 +221,8 @@ object VisionAnalyzers {
         val yRowStride = yPlane.rowStride
         val yPixStride = yPlane.pixelStride
 
-        val darkThreshold = (35 + sensitivity * 25).toInt().coerceIn(25, 65)
-        val ringOffset = 10
+        val darkThreshold = (30 + sensitivity * 20).toInt().coerceIn(20, 50)
+        val ringOffset = (min(width, height) / 32).coerceIn(8, 18)
         val step = 4
 
         val cellHits = IntArray(GRID_COLS * GRID_ROWS)
@@ -217,21 +238,20 @@ object VisionAnalyzers {
                 val centerY = yBuf.get(idx).toInt() and 0xFF
                 if (centerY > darkThreshold) continue
 
-                val topY = yBuf.get((py - ringOffset) * yRowStride + px * yPixStride).toInt() and 0xFF
-                val botY = yBuf.get((py + ringOffset) * yRowStride + px * yPixStride).toInt() and 0xFF
-                val leftY = yBuf.get(rowOff + (px - ringOffset) * yPixStride).toInt() and 0xFF
-                val rightY = yBuf.get(rowOff + (px + ringOffset) * yPixStride).toInt() and 0xFF
+                val topY = safeY(yBuf, (py - ringOffset) * yRowStride + px * yPixStride)
+                val botY = safeY(yBuf, (py + ringOffset) * yRowStride + px * yPixStride)
+                val leftY = safeY(yBuf, rowOff + (px - ringOffset) * yPixStride)
+                val rightY = safeY(yBuf, rowOff + (px + ringOffset) * yPixStride)
 
                 val minRing = min(min(topY, botY), min(leftY, rightY))
                 val maxRing = max(max(topY, botY), max(leftY, rightY))
 
-                // Uniform bright ring around a tiny dark dot
-                if (minRing - centerY >= 55 && (maxRing - minRing) < 45) {
+                if (minRing - centerY >= 70 && (maxRing - minRing) < 35) {
                     val gx = (px * GRID_COLS) / width
                     val cellIdx = gy * GRID_COLS + gx
                     cellHits[cellIdx]++
-                    if (minRing - centerY >= 90) cellBonus[cellIdx]++
-                    cellMaxY[cellIdx] = max(cellMaxY[cellIdx], 200)
+                    if (minRing - centerY >= 100) cellBonus[cellIdx]++
+                    cellMaxY[cellIdx] = max(cellMaxY[cellIdx], 210)
                 }
             }
         }
@@ -243,9 +263,14 @@ object VisionAnalyzers {
             cellMaxY = cellMaxY,
             rotationDegrees = rotation,
             mode = DetectionMode.AI_TFLITE,
-            maxAreaRatio = 0.05f,
+            maxAreaRatio = 0.018f,
+            minHits = 2,
             labelBuilder = { _, _ -> "اشتباه فتحة عدسة دقيقة" }
         )
+    }
+
+    private fun safeY(buf: java.nio.ByteBuffer, index: Int): Int {
+        return if (index in 0 until buf.limit()) (buf.get(index).toInt() and 0xFF) else 128
     }
 
     private fun clusterGridCells(
@@ -255,6 +280,7 @@ object VisionAnalyzers {
         rotationDegrees: Int,
         mode: DetectionMode,
         maxAreaRatio: Float,
+        minHits: Int,
         labelBuilder: (Boolean, Float) -> String
     ): List<DetectionBox> {
         val visited = BooleanArray(GRID_COLS * GRID_ROWS)
@@ -309,19 +335,18 @@ object VisionAnalyzers {
                     }
                 }
 
-                // Filter out giant reflections/windows
+                if (totalHits < minHits) continue
+
                 val areaRatio = cellCount.toFloat() / (GRID_COLS * GRID_ROWS)
                 if (areaRatio > maxAreaRatio) continue
 
-                // Require a small compact cluster
                 val wCells = maxC - minC + 1
                 val hCells = maxR - minR + 1
                 val aspect = wCells.toFloat() / hCells.toFloat()
-                if (aspect > 3.2f || aspect < 0.31f) continue
+                if (aspect > 2.2f || aspect < 0.45f) continue
 
-                // Pad slightly so bounding box looks clean around the spot
-                val padX = 0.025f
-                val padY = 0.025f
+                val padX = 0.02f
+                val padY = 0.02f
                 val rawRect = RectF(
                     (minC.toFloat() / GRID_COLS - padX).coerceIn(0f, 1f),
                     (minR.toFloat() / GRID_ROWS - padY).coerceIn(0f, 1f),
@@ -331,10 +356,10 @@ object VisionAnalyzers {
 
                 val uprightRect = YuvUtils.rotateNormalizedRect(rawRect, rotationDegrees)
                 val hasBonus = totalBonus > 0
-                val confidence = (0.50f + (if (hasBonus) 0.25f else 0.05f) + (peakY / 255f) * 0.20f)
+                val confidence = (0.52f + (if (hasBonus) 0.25f else 0.05f) + (peakY / 255f) * 0.18f)
                     .coerceIn(0.45f, 0.96f)
 
-                val threat = if (hasBonus && confidence >= 0.72f) {
+                val threat = if (hasBonus && confidence >= 0.78f) {
                     ThreatLevel.CONFIRMED
                 } else {
                     ThreatLevel.SUSPECTED
@@ -350,7 +375,7 @@ object VisionAnalyzers {
                         threatLevel = threat
                     )
                 )
-                if (results.size >= 6) return results
+                if (results.size >= 4) return results
             }
         }
         return results

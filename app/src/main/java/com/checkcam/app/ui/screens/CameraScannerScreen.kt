@@ -128,7 +128,7 @@ fun CameraScannerScreen(
 
     // Default mode is Method 2: IR_DETECTION as requested
     var selectedMode by remember { mutableStateOf(DetectionMode.IR_DETECTION) }
-    var sensitivity by remember { mutableFloatStateOf(0.65f) }
+    var sensitivity by remember { mutableFloatStateOf(0.50f) }
     var isTorchOn by remember { mutableStateOf(false) }
     var isAlertVibrateOn by remember { mutableStateOf(true) }
     var isPaused by remember { mutableStateOf(false) }
